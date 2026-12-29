@@ -16,6 +16,8 @@ To run this conversion script, use the following:
 fprime-to-xtce </path/to/fprime/dictionary> -o </path/to/xtce/dictionary>
 ```
 
+The output is validated against the XTCE schema. If it is not valid, the errors are printed and the exit code is 1.
+
 ## Events
 
 F Prime events are a construct above XTCE containers. These are represented and handled in the the consuming tools (e.g. YAMCS).
@@ -25,6 +27,9 @@ F Prime events are a construct above XTCE containers. These are represented and 
 An F Prime range type becomes the XTCE type of its base type with a `ValidRange` (telemetry) or `ValidRangeSet`
 (commands). A `U64` range that admits values above 2^63 - 1 is converted without limits, with a warning: XTCE valid
 ranges are signed 64-bit values.
+
+An inclusive infinite bound on a float range is omitted, as it limits nothing. An exclusive one becomes the largest
+finite value of the base type.
 
 ## Vector Types
 

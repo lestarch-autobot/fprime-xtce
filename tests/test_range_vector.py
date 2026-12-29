@@ -5,15 +5,21 @@ Copyright (c) 2026 LeStarch. All rights reserved.
 This software is Licensed under the Apache 2.0 License. See LICENSE for details.
 """
 
+import contextlib
 import copy
+import io
 import json
+import math
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
+from fprime_xtce.__main__ import main
 from fprime_xtce.type_converter import convert_range_type, convert_type_definitions
 from fprime_xtce.utilities import name_range_types, range_type_name
 from fprime_xtce.vectors import VectorAnalysis, expand_vectors
@@ -26,6 +32,7 @@ I16 = {"name": "I16", "kind": "integer", "size": 16, "signed": True}
 U16 = {"name": "U16", "kind": "integer", "size": 16, "signed": False}
 U64 = {"name": "U64", "kind": "integer", "size": 64, "signed": False}
 F32 = {"name": "F32", "kind": "float", "size": 32}
+F64 = {"name": "F64", "kind": "float", "size": 64}
 
 
 def range_type(name, base_type, lower=None, upper=None):
@@ -71,6 +78,12 @@ def build_dictionary():
         {"kind": "struct", "qualifiedName": "Rv.Limits", "default": {"percent": 0, "level": 0}, "members": {
             "percent": {"type": percent(), "index": 0},
             "level": {"type": range_type("I16 in [-10, 10)", I16, (-10, True), (10, False)), "index": 1},
+        }},
+        {"kind": "struct", "qualifiedName": "Rv.Edges", "default": {"stored": 0, "finite": 0.0}, "members": {
+            "stored": {"type": range_type("FwSizeStoreType in [0, 9]", identifier("FwSizeStoreType"),
+                                          (0, True), (9, True)), "index": 0},
+            "finite": {"type": range_type("F64 in (-inf, inf)", F64, (-math.inf, False), (math.inf, False)),
+                       "index": 1},
         }},
         vector("Rv.Bytes", U8, 4),
         vector("Rv.Duties", range_type("F32 in [0.0, 1.0]", F32, (0.0, True), (1.0, True)), 3, U8),
@@ -179,6 +192,17 @@ class TestRangeTypes(unittest.TestCase):
         _, data = self.convert(range_type("F32 in [1, 2)", F32, (1, True), (2, False)))
         self.assertEqual(data["ValidRange"], {"minInclusive": 1.0, "maxExclusive": 2.0})
 
+    def test_infinite_float_bounds(self):
+        """Inclusive infinite bounds are omitted, exclusive ones become the largest finite value"""
+        _, data = self.convert(range_type("F32 in [-inf, inf]", F32, (-math.inf, True), (math.inf, True)))
+        self.assertNotIn("ValidRange", data)
+        _, data = self.convert(range_type("F32 in [1.0, inf]", F32, (1.0, True), (math.inf, True)))
+        self.assertEqual(data["ValidRange"], {"minInclusive": 1.0})
+        f32_max = struct.unpack(">f", bytes.fromhex("7f7fffff"))[0]
+        for base_type, largest in ((F32, f32_max), (F64, sys.float_info.max)):
+            _, data = self.convert(range_type("(-inf, inf)", base_type, (-math.inf, False), (math.inf, False)))
+            self.assertEqual(data["ValidRange"], {"minInclusive": -largest, "maxInclusive": largest})
+
     def test_command_ranges(self):
         """Command argument types restrict values with a ValidRangeSet"""
         _, data = self.convert(percent(), is_command=True)
@@ -192,6 +216,9 @@ class TestRangeTypes(unittest.TestCase):
             range_type("U8 in [true, 2]", U8, (True, True), (2, True)),
             range_type("F32 in [nan, 2]", F32, (float("nan"), True), (2, True)),
             range_type("F32 in [a, 2]", F32, ("a", True), (2, True)),
+            range_type("F32 in [inf, --)", F32, (math.inf, True)),
+            range_type("F32 in (--, -inf)", F32, None, (-math.inf, False)),
+            range_type("M.Missing in [0, 1]", identifier("M.Missing"), (0, True), (1, True)),
             range_type("bool in [0, 1]", {"name": "bool", "kind": "bool", "size": 8}, (0, True), (1, True)),
         ):
             with self.assertRaises(ValueError):
@@ -211,6 +238,23 @@ class TestRangeTypes(unittest.TestCase):
         self.assertEqual(data["ValidRange"], {"minInclusive": 1, "maxInclusive": 2 ** 63 - 1})
         _, data = self.convert(range_type("U64 in [0, 2^64)", U64, (0, True), (2 ** 64, False)))
         self.assertNotIn("ValidRange", data)
+
+    def test_alias_base_type(self):
+        """A base type that is an alias is replaced by the type it stands for, through any number of aliases"""
+        dictionary = {
+            "typeDefinitions": [
+                {"kind": "alias", "qualifiedName": "M.Count", "type": U16, "underlyingType": U16},
+                {"kind": "alias", "qualifiedName": "M.Total", "type": identifier("M.Count"),
+                 "underlyingType": identifier("M.Count")},
+            ],
+            "ranges": [range_type(f"{name} in [1, 9]", identifier(name), (1, True), (9, True))
+                       for name in ("M.Count", "M.Total")],
+        }
+        self.assertEqual([item["name"] for item in name_range_types(dictionary)], ["U16_ge_1_le_9"])
+        for descriptor in dictionary["ranges"]:
+            data = convert_range_type(descriptor)["IntegerParameterType"]
+            self.assertEqual(data["IntegerDataEncoding"]["sizeInBits"], 16)
+            self.assertEqual(data["ValidRange"], {"minInclusive": 1, "maxInclusive": 9})
 
     def test_alias_of_range(self):
         """An alias of a range type is defined in full under the alias name"""
@@ -529,6 +573,76 @@ class TestRangeVectorGeneration(unittest.TestCase):
         for tag, known in (("ArrayParameterType", parameter_types), ("ArrayArgumentType", argument_types)):
             for element in self.root.iter(f"{XTCE_NS}{tag}"):
                 self.assertIn(element.get("arrayTypeRef"), known)
+
+
+
+class TestOutputValidation(unittest.TestCase):
+    """Test that the CLI validates what it writes"""
+
+    def run_main(self, errors):
+        """Run the CLI with the given schema errors, returning its exit code and stderr"""
+        dictionary = Path(__file__).parent / "data" / "SimpleTestDictionary.json"
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir, contextlib.redirect_stderr(stderr), \
+                mock.patch("fprime_xtce.__main__.validate_xtce", return_value=(not errors, errors)) as validate:
+            output_path = Path(temp_dir) / "dictionary.xml"
+            try:
+                code = main([str(dictionary), "-o", str(output_path)])
+            except SystemExit as exc:
+                code = exc.code
+            validate.assert_called_once_with(output_path)
+        return code, stderr.getvalue()
+
+    def test_valid_output(self):
+        """Valid output succeeds"""
+        self.assertEqual(self.run_main([]), (None, ""))
+
+    def test_invalid_output(self):
+        """Invalid output fails and each error is reported"""
+        code, stderr = self.run_main(["first problem", "second problem"])
+        self.assertEqual(code, 1)
+        self.assertIn("is not valid XTCE", stderr)
+        self.assertIn("first problem", stderr)
+        self.assertIn("second problem", stderr)
+
+    def test_aliases_convert_to_valid_types(self):
+        """Aliases of strings, aliases and named types are types of their own, in telemetry and in commands"""
+        with open(Path(__file__).parent / "data" / "SimpleTestDictionary.json") as file_handle:
+            dictionary = json.load(file_handle)
+        text = {"name": "string", "kind": "string", "size": 20}
+        dictionary["typeDefinitions"] += [
+            {"kind": "struct", "qualifiedName": "Al.Pair", "default": {"a": 0}, "members": {
+                "a": {"type": U8, "index": 0}}},
+            {"kind": "alias", "qualifiedName": "Al.PairAlias", "type": identifier("Al.Pair"),
+             "underlyingType": identifier("Al.Pair")},
+            {"kind": "alias", "qualifiedName": "Al.Text", "type": text, "underlyingType": text},
+            {"kind": "alias", "qualifiedName": "Al.Count", "type": U16, "underlyingType": U16},
+            {"kind": "alias", "qualifiedName": "Al.Total", "type": identifier("Al.Count"), "underlyingType": U16},
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path, output_path = Path(temp_dir) / "dictionary.json", Path(temp_dir) / "dictionary.xml"
+            json_path.write_text(json.dumps(dictionary))
+            self.assertIsNone(main([str(json_path), "-o", str(output_path)]))
+            root = ET.parse(output_path).getroot()
+        for name, kind in (("PairAlias", "Aggregate"), ("Text", "String"), ("Total", "Integer")):
+            for use in ("Parameter", "Argument"):
+                found = [item for item in root.iter(f"{XTCE_NS}{kind}{use}Type") if item.get("name") == name]
+                self.assertEqual(len(found), 1, f"{name} {use}")
+                if name == "Total":
+                    self.assertRegex(found[0].get("baseType"), "^/[^/.]+/Al/Count$")
+
+    def test_schema_detects_infinite_bound(self):
+        """An infinity as Python writes it does not pass the schema"""
+        content = """<?xml version="1.0"?>
+            <SpaceSystem name="T" xmlns="http://www.omg.org/spec/XTCE/20180204"><TelemetryMetaData><ParameterTypeSet>
+            <FloatParameterType name="F" sizeInBits="32"><FloatDataEncoding sizeInBits="32"/>
+            <ValidRange maxInclusive="{}"/></FloatParameterType>
+            </ParameterTypeSet></TelemetryMetaData></SpaceSystem>"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            xml_path = Path(temp_dir) / "bound.xml"
+            for bound, expected in (("1.0", True), ("inf", False)):
+                xml_path.write_text(content.format(bound))
+                self.assertEqual(validate_xtce(xml_path)[0], expected)
 
 
 if __name__ == "__main__":

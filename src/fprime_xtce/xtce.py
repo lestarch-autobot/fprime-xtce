@@ -333,10 +333,7 @@ def validate_xtce(xml_path: Path) -> Tuple[bool, List[str]]:
     if not xml_path.exists():
         raise FileNotFoundError(f"XML file not found: {xml_path}")
 
-    # Path to the XSD schema file relative to the test file
-    schema_location = (
-        Path(__file__).parent.parent.parent / "src" / "fprime_xtce" / "data" / "xtce.xsd"
-    )
+    schema_location = Path(__file__).parent / "data" / "xtce.xsd"
     try:
         schema = xmlschema.XMLSchema(schema_location)
     except xmlschema.XMLSchemaException as exc:

@@ -251,10 +251,49 @@ def range_type_name(range_type):
     return name if name != range_type["baseType"]["name"] else f"{name}_unbounded"
 
 
+def resolve_alias(type_descriptor, definitions):
+    """ Type descriptor that a type descriptor stands for once aliases are followed
+
+    Args:
+        type_descriptor: F Prime type descriptor
+        definitions: type definitions by qualified name
+    Returns:
+        the first descriptor that does not name an alias, or that names an alias of itself
+    """
+    visited = set()
+    while type_descriptor.get("kind") == "qualifiedIdentifier" and type_descriptor["name"] not in visited:
+        visited.add(type_descriptor["name"])
+        definition = definitions.get(type_descriptor["name"], {})
+        if definition.get("kind") != "alias":
+            break
+        type_descriptor = definition["underlyingType"]
+    return type_descriptor
+
+
+def expand_named_aliases(fprime_dict):
+    """ Replace each alias of an array, enum or struct by a copy of that definition under the name of the alias
+
+    XTCE has no alias of a type. Aliases of vectors are left to the expansion of vectors.
+
+    Args:
+        fprime_dict: F Prime dictionary (loaded from JSON), updated in place
+    """
+    type_definitions = fprime_dict.get("typeDefinitions", [])
+    definitions = {definition["qualifiedName"]: definition for definition in type_definitions}
+    for index, alias in enumerate(type_definitions):
+        if alias.get("kind") != "alias":
+            continue
+        aliased = definitions.get(resolve_alias(alias["type"], definitions).get("name"), {})
+        if aliased.get("kind") in ("array", "enum", "struct"):
+            overrides = {key: alias[key] for key in ("qualifiedName", "annotation") if key in alias}
+            type_definitions[index] = {**aliased, **overrides}
+
+
 def name_range_types(fprime_data):
     """ Give each range type descriptor within the F Prime data its XTCE name (see range_type_name)
 
-    The FPP name of the range is kept as "fppName". Descriptors already named are left unchanged.
+    The FPP name of the range is kept as "fppName". Descriptors already named are left unchanged. A base type that is
+    an alias is replaced by the type it stands for, when the data holds the "typeDefinitions" of the dictionary.
 
     Args:
         fprime_data: F Prime dictionary, or any part of it, updated in place
@@ -262,11 +301,14 @@ def name_range_types(fprime_data):
         list of the distinct range type descriptors found, in the order found
     """
     found = {}
+    type_definitions = fprime_data.get("typeDefinitions", []) if isinstance(fprime_data, dict) else []
+    definitions = {definition["qualifiedName"]: definition for definition in type_definitions}
 
     def visit(data):
         """ Search dictionaries and lists for range type descriptors """
         if isinstance(data, dict):
             if data.get("kind") == "range" and "baseType" in data:
+                data["baseType"] = resolve_alias(data["baseType"], definitions)
                 if "fppName" not in data:
                     data["fppName"] = data["name"]
                     data["name"] = range_type_name(data)

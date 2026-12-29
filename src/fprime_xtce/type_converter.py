@@ -7,6 +7,7 @@ Copyright (c) 2026 LeStarch. All rights reserved.
 This software is Licensed under the Apache 2.0 License. See LICENSE for details.
 """
 
+import math
 import sys
 from collections.abc import Iterable, Mapping
 from .utilities import convert_to_xtce_reference
@@ -74,7 +75,7 @@ def convert_type_definitions(fprime_type_def_or_defs, detected_string_types, dep
     elif kind == "struct":
         return convert_struct_definition(fprime_type_def_or_defs, detected_string_types, deployment)
     elif kind == "alias":
-        return convert_alias_definition(fprime_type_def_or_defs, deployment, is_command)
+        return convert_alias_definition(fprime_type_def_or_defs, deployment, is_command, size_tag_bits)
     elif kind == "integer":
         return _convert_integer_type(fprime_type_def_or_defs, deployment)
     elif kind == "float":
@@ -191,11 +192,20 @@ def _integer_valid_range(range_type):
     return valid_range
 
 
+# Largest finite value of each float size in bits
+FLOAT_MAX = {32: (2 - 2 ** -23) * 2.0 ** 127, 64: sys.float_info.max}
+
+
 def _float_valid_range(range_type):
-    """ XTCE float valid range attributes of an F Prime range type """
+    """ XTCE float valid range attributes of an F Prime range type
+
+    YAMCS cannot read an infinite bound. An inclusive one limits nothing and is omitted. An exclusive one admits only
+    finite values, thus becomes the largest finite value of the base type.
+    """
     valid_range = {}
-    for key, inclusive, exclusive in (
-        ("lowerBound", "minInclusive", "minExclusive"), ("upperBound", "maxInclusive", "maxExclusive")
+    for key, inclusive, exclusive, unlimited in (
+        ("lowerBound", "minInclusive", "minExclusive", -math.inf),
+        ("upperBound", "maxInclusive", "maxExclusive", math.inf),
     ):
         bound = range_type.get(key)
         if bound is None:
@@ -203,6 +213,12 @@ def _float_valid_range(range_type):
         value = bound["value"]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
             raise ValueError(f"Range {range_type.get('fppName', range_type['name'])} has non-numeric bound: {value}")
+        if value == unlimited:
+            if not bound["inclusive"]:
+                valid_range[inclusive] = math.copysign(FLOAT_MAX[range_type["baseType"]["size"]], value)
+            continue
+        if math.isinf(value):
+            raise ValueError(f"Range {range_type.get('fppName', range_type['name'])} admits no finite value")
         valid_range[inclusive if bound["inclusive"] else exclusive] = float(value)
     return valid_range
 
@@ -600,7 +616,8 @@ def convert_struct_definition(fprime_struct_def, detected_string_types, deployme
     return xtce_type
 
 
-def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
+def convert_alias_definition(fprime_alias_def, deployment, is_command=False,
+                             size_tag_bits=DEFAULT_STRING_SIZE_TAG_BITS):
     """
     Convert F Prime type alias definition to XTCE type reference.
 
@@ -622,6 +639,9 @@ def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
     name = fprime_alias_def["qualifiedName"]
 
     aliased_type = fprime_alias_def["type"]
+    base_type = aliased_type["name"]
+    if aliased_type["kind"] == "qualifiedIdentifier":
+        base_type = convert_to_xtce_reference(base_type, deployment)
     underlying_type = fprime_alias_def["underlyingType"]
     
     # Determine the XTCE type based on the underlying type
@@ -635,7 +655,7 @@ def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
         xtce_type = {
             "IntegerParameterType": {
                 "name": name,
-                "baseType": aliased_type["name"],
+                "baseType": base_type,
                 "signed": underlying_type.get("signed", False),
                 "sizeInBits": underlying_type["size"]
             }
@@ -644,7 +664,7 @@ def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
         xtce_type = {
             "FloatParameterType": {
                 "name": name,
-                "baseType": aliased_type["name"],
+                "baseType": base_type,
                 "sizeInBits": underlying_type["size"]
             }
         }
@@ -652,16 +672,12 @@ def convert_alias_definition(fprime_alias_def, deployment, is_command=False):
         xtce_type = {
             "BooleanParameterType": {
                 "name": name,
-                "baseType": aliased_type["name"]
+                "baseType": base_type
             }
         }
     elif underlying_kind == "string":
-        xtce_type = {
-            "TypeAlias": {
-                "name": name,
-                "baseType": "string"
-            }
-        }
+        xtce_type = _convert_string_type(underlying_type, None, deployment, is_command, size_tag_bits)
+        xtce_type["StringParameterType"]["name"] = name
     else:
         # For other types, create a generic reference
         xtce_type = {
