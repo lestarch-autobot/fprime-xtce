@@ -1,7 +1,8 @@
 """Randomized test of the conversion of F Prime range and vector types nested in every other type
 
 Each round builds a random dictionary, converts it, and reads packets through the generated XTCE with a small reader that
-follows YAMCS: the values read must be those that were serialized, and only values outside a range may be flagged.
+follows YAMCS: the values read must be those that were serialized, and only values outside a range may be flagged. The
+command arguments that are ranges are checked in the same way. Other arguments are only checked to be valid XTCE.
 
 The seed is new for each run and printed on failure. Set FPRIME_XTCE_TEST_SEED to that value to repeat the run.
 
@@ -186,7 +187,7 @@ class XtceReader:
     def __init__(self, path):
         """Index the types and parameters of the document by absolute path"""
         self.root = ET.parse(path).getroot()
-        self.types, self.parameters = {}, {}
+        self.types, self.parameters, self.argument_types = {}, {}, {}
         self.index(self.root, "")
 
     def index(self, system, prefix):
@@ -195,6 +196,8 @@ class XtceReader:
         for name, table in (("ParameterTypeSet", self.types), ("ParameterSet", self.parameters)):
             for item in system.findall(f"{XTCE_NS}TelemetryMetaData/{XTCE_NS}{name}/*"):
                 table[f"{prefix}/{item.get('name')}"] = item
+        for item in system.findall(f"{XTCE_NS}CommandMetaData/{XTCE_NS}ArgumentTypeSet/*"):
+            self.argument_types[f"{prefix}/{item.get('name')}"] = item
         for child in system.findall(f"{XTCE_NS}SpaceSystem"):
             self.index(child, prefix)
 
@@ -209,6 +212,13 @@ class XtceReader:
             path = self.absolute(name)
             self.extracted[path] = self.read_type(self.absolute(self.parameters[path].get("parameterTypeRef")))
         return [self.extracted[self.absolute(name)] for name in names], self.flagged, self.data
+
+    def read_range_argument(self, name, data):
+        """Read a command argument that is a range, returning its value and whether it is out of range"""
+        self.data, self.flagged = data, 0
+        argument, = (item for item in self.root.iter(f"{XTCE_NS}Argument") if item.get("name") == name)
+        type_ = self.argument_types[self.absolute(argument.get("argumentTypeRef"))]
+        return self.read_number(type_.tag.replace(XTCE_NS, "").replace("ArgumentType", ""), type_), self.flagged
 
     def take(self, bits):
         """Next bytes of the packet"""
@@ -262,6 +272,8 @@ class XtceReader:
     def read_number(self, kind, type_):
         """Read a number or enumeration value, counting those outside the valid range of the type"""
         valid = type_.find(f"{XTCE_NS}ValidRange")
+        if valid is None:
+            valid = type_.find(f"{XTCE_NS}ValidRangeSet/{XTCE_NS}ValidRange")
         bounds = {} if valid is None else dict(valid.attrib)
         encoding = type_.find(f"{XTCE_NS}FloatDataEncoding")
         if encoding is not None:
@@ -327,6 +339,9 @@ class TestRandomDictionaries(unittest.TestCase):
                     self.assertEqual(read, [item[1] for item in generated])
                     self.assertEqual(flagged, sum(item[2] for item in generated))
                     self.assertEqual(left, b"")
+                    for index, (type_, (data, value, out_of_range)) in enumerate(zip(channels, generated)):
+                        if types.resolve(type_)["kind"] == "range":
+                            self.assertEqual(reader.read_range_argument(f"arg{index}", data), (value, out_of_range))
 
 
 if __name__ == "__main__":
