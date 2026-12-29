@@ -118,9 +118,13 @@ class VectorAnalysis:
         if base_type.get("kind") != "integer":
             raise ValueError(f"Vector {vector['qualifiedName']} must have an integer length representation type, "
                              f"found: {length_type.get('name')}")
+        if base_type["size"] == 64:
+            # YAMCS does not size an array by an unsigned 64-bit value. No maximum size is large enough to need one.
+            base_type = dict(base_type, signed=True)
         size_type = {
             "kind": "range",
             "baseType": base_type,
+            "lowerBound": {"value": 0, "inclusive": True},
             "upperBound": {"value": vector["maxSize"], "inclusive": True},
         }
         # Named apart from the ranges of the dictionary, and after the integer type such that vectors may share it

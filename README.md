@@ -52,6 +52,7 @@ Telemetry with nested vectors needs YAMCS with the `fprime-yamcs` plugin, whose 
 
 - A telemetry packet holding an empty nested vector is dropped: the YAMCS parameter archive fails on an empty array
   within a value. Vectors that are channels themselves may be empty.
+- An empty vector channel of enumerations or booleans is shown as invalid, with its size of 0.
 - The `size` member of a nested vector in telemetry is shown as text.
 - Vectors of more than 10000 elements need the YAMCS processor option `maxArraySize` raised.
 - A command value nested two or more levels below an array must be given as JSON text, e.g. a vector of vectors as

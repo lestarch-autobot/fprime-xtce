@@ -312,6 +312,16 @@ class TestVectorAnalysis(unittest.TestCase):
         user = range_type("U16 in [--, 4]", U16, None, (4, True))
         self.assertNotEqual(aliased["name"], range_type_name(user))
 
+    def test_64_bit_size_is_signed(self):
+        """YAMCS does not size an array by an unsigned 64-bit value, thus such a size is converted as a signed one"""
+        for is_command in (False, True):
+            data, = convert_range_type(self.analysis.size_type(vector("Rv.A", U8, 4, U64)), is_command).values()
+            self.assertTrue(data["signed"])
+            self.assertEqual(data["IntegerDataEncoding"]["sizeInBits"], 64)
+            self.assertEqual(data["IntegerDataEncoding"]["encoding"], "twosComplement")
+            valid_range = data["ValidRangeSet"][0]["ValidRange"] if is_command else data["ValidRange"]
+            self.assertEqual(valid_range, {"minInclusive": 0, "maxInclusive": 4})
+
     def test_size_name_collision_rejected(self):
         """An item named as the size of a vector alongside it is an error"""
         dictionary = copy.deepcopy(self.dictionary)
