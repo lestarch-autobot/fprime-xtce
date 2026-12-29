@@ -25,6 +25,23 @@
       "annotation": "The type of a telemetry packet identifier"
     },
     {
+      "kind": "alias",
+      "qualifiedName": "FwOpcodeType",
+      "type": {
+        "name": "U32",
+        "kind": "integer",
+        "size": 32,
+        "signed": false
+      },
+      "underlyingType": {
+        "name": "U32",
+        "kind": "integer",
+        "size": 32,
+        "signed": false
+      },
+      "annotation": "The type of a command opcode"
+    },
+    {
       "kind": "enum",
       "qualifiedName": "Component.Status",
       "representationType": {

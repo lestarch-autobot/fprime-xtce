@@ -215,6 +215,8 @@ def recurse_xml_dictionary(element: Optional[ET.Element], node_data: Dict[str, A
             # Text of the current element, for elements that also carry attributes
             if data_key == "#text":
                 element.text = str(data_value)
+            elif data_key == "#comment":
+                element.append(ET.Comment(f" {data_value} "))
             # If the value is a list, create multiple child elements
             elif isinstance(data_value, list):
                 assert (
@@ -343,3 +345,55 @@ def validate_xtce(xml_path: Path) -> Tuple[bool, List[str]]:
 
     errors = [str(err) for err in schema.iter_errors(xml_path)]
     return len(errors) == 0, errors
+
+
+def find_undefined_types(xml_path: Path) -> List[str]:
+    """Find the references of an XTCE XML document to types it does not define, which the XTCE schema cannot detect.
+
+    An absolute reference is looked up from the root SpaceSystem. A relative one is looked up from the SpaceSystem
+    holding it, then from each parent in turn. Parameter types and argument types are separate.
+
+    Args:
+        xml_path: Path to the XML document to check.
+
+    Returns:
+        One human-readable error per undefined type, naming the first element that uses it.
+    """
+    defined = set()
+    references = []
+
+    def visit(element, system, kind, user):
+        """Collect the types defined and referenced within an element"""
+        if not isinstance(element.tag, str):
+            return
+        tag = element.tag.rpartition("}")[2]
+        name = element.get("name")
+        if tag == "SpaceSystem":
+            system = system + (name,)
+        elif tag in ("ParameterTypeSet", "ArgumentTypeSet"):
+            kind = tag[:-len("TypeSet")]
+            defined.update((kind, system + (child.get("name"),)) for child in element)
+        if name is not None:
+            user = f"{tag} {name} of {'/'.join(system)}"
+        for attribute, reference_kind in (
+            ("parameterTypeRef", "Parameter"), ("argumentTypeRef", "Argument"),
+            ("arrayTypeRef", kind), ("typeRef", kind), ("baseType", kind),
+        ):
+            if element.get(attribute) is not None:
+                references.append((reference_kind, element.get(attribute), system, user))
+        for child in element:
+            visit(child, system, kind, user)
+
+    def is_defined(kind, reference, system):
+        """Look up a type reference made from a SpaceSystem"""
+        path = tuple(part for part in reference.split("/") if part)
+        if reference.startswith("/"):
+            return (kind, path) in defined
+        return any((kind, system[:depth] + path) in defined for depth in range(len(system), 0, -1))
+
+    visit(ET.parse(xml_path).getroot(), (), None, None)
+    errors = {}
+    for kind, reference, system, user in references:
+        if (kind, reference) not in errors and not is_defined(kind, reference, system):
+            errors[(kind, reference)] = f"{kind} type {reference} is not defined, but is used by {user}"
+    return list(errors.values())

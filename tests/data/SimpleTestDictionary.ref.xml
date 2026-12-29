@@ -103,6 +103,7 @@
         <IntegerDataEncoding sizeInBits="16" />
       </IntegerParameterType>
       <IntegerParameterType name="FwTlmPacketizeIdType" shortDescription="The type of a telemetry packet identifier" baseType="U16" signed="false" sizeInBits="16" />
+      <IntegerParameterType name="FwOpcodeType" shortDescription="The type of a command opcode" baseType="U32" signed="false" sizeInBits="32" />
       <IntegerParameterType name="FwTimeContextStoreType" shortDescription="The type used to serialize a time context value" baseType="U8" signed="false" sizeInBits="8" />
       <EnumeratedParameterType name="TimeBase" shortDescription="Define enumeration for Time base types">
         <IntegerDataEncoding sizeInBits="16" encoding="unsigned" byteOrder="mostSignificantByteFirst" />
@@ -356,6 +357,7 @@
         <IntegerDataEncoding sizeInBits="16" />
       </IntegerArgumentType>
       <IntegerArgumentType name="FwTlmPacketizeIdType" shortDescription="The type of a telemetry packet identifier" baseType="U16" signed="false" sizeInBits="16" />
+      <IntegerArgumentType name="FwOpcodeType" shortDescription="The type of a command opcode" baseType="U32" signed="false" sizeInBits="32" />
       <IntegerArgumentType name="FwTimeContextStoreType" shortDescription="The type used to serialize a time context value" baseType="U8" signed="false" sizeInBits="8" />
       <EnumeratedArgumentType name="TimeBase" shortDescription="Define enumeration for Time base types">
         <IntegerDataEncoding sizeInBits="16" encoding="unsigned" byteOrder="mostSignificantByteFirst" />

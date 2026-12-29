@@ -153,7 +153,6 @@ def _convert_float_type(fprime_type_desc, deployment):
 
 
 # Limits of the XTCE "long" used for integer valid ranges
-XTCE_LONG_MIN = -(2 ** 63)
 XTCE_LONG_MAX = 2 ** 63 - 1
 
 
@@ -161,35 +160,44 @@ def _integer_valid_range(range_type):
     """ XTCE integer valid range attributes of an F Prime range type
 
     XTCE integer ranges are inclusive, so exclusive bounds move one toward the inside of the range. Bounds that are no
-    tighter than the base type, or that an XTCE long cannot hold, are left to the encoding of the base type.
+    tighter than the base type are left to the encoding of the base type.
 
-    A processor holds each bound as a signed 64-bit value, and assumes the largest such value when there is no upper
-    bound. A range admitting larger values thus cannot be expressed: any valid range would reject those values. Such a
-    range is not limited at all, with a warning.
+    XTCE holds each bound as a signed 64-bit value. A range admitting larger values has its bounds written as the
+    signed values of the same bits, with a comment: YAMCS compares the bounds of unsigned types as unsigned. Such a
+    range always has an upper bound, as YAMCS otherwise assumes the largest signed value.
+
+    Returns:
+        tuple of the valid range attributes, and the comment to write ahead of them or None
     """
     base_type = range_type["baseType"]
+    name = range_type.get("fppName", range_type["name"])
     signed = base_type.get("signed", False)
     type_min = -(2 ** (base_type["size"] - 1)) if signed else 0
     type_max = 2 ** (base_type["size"] - (1 if signed else 0)) - 1
-    valid_range = {}
-    for key, attribute, step, is_tighter in (
-        ("lowerBound", "minInclusive", 1, lambda value: value > type_min),
-        ("upperBound", "maxInclusive", -1, lambda value: value < type_max),
-    ):
+    limits = {}
+    for key, step, unlimited in (("lowerBound", 1, type_min), ("upperBound", -1, type_max)):
         bound = range_type.get(key)
         if bound is None:
+            limits[key] = unlimited
             continue
         value = bound["value"]
         if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"Range {range_type.get('fppName', range_type['name'])} has non-integer bound: {value}")
-        value = value if bound["inclusive"] else value + step
-        if is_tighter(value) and XTCE_LONG_MIN <= value <= XTCE_LONG_MAX:
-            valid_range[attribute] = value
-    if valid_range and type_max > XTCE_LONG_MAX and "maxInclusive" not in valid_range:
-        print(f"[WARNING] range {range_type.get('fppName', range_type['name'])} admits values above {XTCE_LONG_MAX}, "
-              "which XTCE valid ranges cannot hold: its limits are not converted", file=sys.stderr)
-        return {}
-    return valid_range
+            raise ValueError(f"Range {name} has non-integer bound: {value}")
+        limits[key] = value if bound["inclusive"] else value + step
+    lower, upper = max(limits["lowerBound"], type_min), min(limits["upperBound"], type_max)
+    if lower > type_max or upper < type_min:
+        raise ValueError(f"Range {name} admits no value of its base type")
+    valid_range = {}
+    if lower > type_min:
+        valid_range["minInclusive"] = lower
+    if upper < type_max:
+        valid_range["maxInclusive"] = upper
+    if not valid_range or upper <= XTCE_LONG_MAX:
+        return valid_range, None
+    valid_range["maxInclusive"] = upper
+    comment = (f"Works only in YAMCS for now: the valid range is {lower} to {upper}, written as the signed 64-bit "
+               "values of the same bits. YAMCS compares them as unsigned.")
+    return {key: value - 2 ** 64 if value > XTCE_LONG_MAX else value for key, value in valid_range.items()}, comment
 
 
 # Largest finite value of each float size in bits
@@ -244,15 +252,17 @@ def convert_range_type(fprime_range_type, is_command=False, name=None):
     base_type = fprime_range_type["baseType"]
     if base_type.get("kind") == "integer":
         xtce_type = _convert_integer_type(base_type, None)
-        valid_range = _integer_valid_range(fprime_range_type)
+        valid_range, comment = _integer_valid_range(fprime_range_type)
     elif base_type.get("kind") == "float":
         xtce_type = _convert_float_type(base_type, None)
-        valid_range = _float_valid_range(fprime_range_type)
+        valid_range, comment = _float_valid_range(fprime_range_type), None
     else:
         raise ValueError(f"Range types must have an integer or float base type, found: {base_type.get('kind')}")
     data = list(xtce_type.values())[0]
     data["name"] = name if name is not None else fprime_range_type["name"]
     data["shortDescription"] = fprime_range_type.get("fppName", fprime_range_type["name"])
+    if comment:
+        data["#comment"] = comment
     if valid_range and is_command:
         # Named so that the telemetry to command rewrite leaves this command-only construct alone
         data["ValidRangeSet"] = [{"ValidRange": valid_range}]

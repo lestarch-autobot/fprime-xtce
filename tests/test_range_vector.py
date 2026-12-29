@@ -23,7 +23,7 @@ from fprime_xtce.__main__ import main
 from fprime_xtce.type_converter import convert_range_type, convert_type_definitions
 from fprime_xtce.utilities import name_range_types, range_type_name
 from fprime_xtce.vectors import VectorAnalysis, expand_vectors
-from fprime_xtce.xtce import validate_xtce
+from fprime_xtce.xtce import find_undefined_types, validate_xtce
 
 XTCE_NS = "{http://www.omg.org/spec/XTCE/20180204}"
 
@@ -102,6 +102,8 @@ def build_dictionary():
         {"name": "Rv.comp.Bytes", "type": identifier("Rv.Bytes"), "id": 503, "telemetryUpdate": "always"},
         {"name": "Rv.comp.Duties", "type": identifier("Rv.Duties"), "id": 504, "telemetryUpdate": "always"},
         {"name": "Rv.comp.Holder", "type": identifier("Rv.Holder"), "id": 505, "telemetryUpdate": "always"},
+        {"name": "Rv.comp.Large", "type": range_type("U64 in [1, --)", U64, (1, True)), "id": 506,
+         "telemetryUpdate": "always"},
     ]
     dictionary["telemetryPacketSets"] = [{"name": "Packets", "omitted": [], "members": [
         {"name": "Rv.Packet", "id": 1, "group": 1,
@@ -119,6 +121,7 @@ def build_dictionary():
             {"name": "level", "type": range_type("I16 in [-10, 10)", I16, (-10, True), (10, False))},
             {"name": "gain", "type": range_type("F32 in (0.0, 10.5]", F32, (0.0, False), (10.5, True))},
             {"name": "aliased", "type": identifier("Rv.Percent")},
+            {"name": "large", "type": range_type("U64 in [1, --)", U64, (1, True))},
         ]},
         {"name": "Rv.comp.SET_VECTORS", "opcode": 701, "commandKind": "async", "formalParams": [
             {"name": "before", "type": U8},
@@ -216,6 +219,8 @@ class TestRangeTypes(unittest.TestCase):
             range_type("U8 in [true, 2]", U8, (True, True), (2, True)),
             range_type("F32 in [nan, 2]", F32, (float("nan"), True), (2, True)),
             range_type("F32 in [a, 2]", F32, ("a", True), (2, True)),
+            range_type("U64 in [2^64, --)", U64, (2 ** 64, True)),
+            range_type("U64 in (--, 0)", U64, None, (0, False)),
             range_type("F32 in [inf, --)", F32, (math.inf, True)),
             range_type("F32 in (--, -inf)", F32, None, (-math.inf, False)),
             range_type("M.Missing in [0, 1]", identifier("M.Missing"), (0, True), (1, True)),
@@ -225,19 +230,29 @@ class TestRangeTypes(unittest.TestCase):
                 self.convert(descriptor)
 
     def test_unsigned_64_bit_range_above_signed_maximum(self):
-        """A range admitting values a signed 64-bit bound cannot hold is not limited, rather than limited wrongly"""
-        for descriptor in (
-            range_type("U64 in [1, --)", U64, (1, True)),
-            range_type("U64 in [1, 2^63]", U64, (1, True), (2 ** 63, True)),
+        """Bounds a signed 64-bit value cannot hold are written as the signed value of the same bits, with a comment"""
+        for descriptor, expected in (
+            (range_type("U64 in [1, --)", U64, (1, True)), (1, -1)),
+            (range_type("U64 in [1, 2^63]", U64, (1, True), (2 ** 63, True)), (1, -(2 ** 63))),
+            (range_type("U64 in [2^63, 2^63 + 10]", U64, (2 ** 63, True), (2 ** 63 + 10, True)),
+             (-(2 ** 63), -(2 ** 63) + 10)),
+            (range_type("U64 in (2^63 - 1, --)", U64, (2 ** 63 - 1, False)), (-(2 ** 63), -1)),
         ):
-            for is_command in (False, True):
-                _, data = self.convert(descriptor, is_command=is_command)
-                self.assertNotIn("ValidRange", data)
-                self.assertNotIn("ValidRangeSet", data)
+            valid_range = dict(zip(("minInclusive", "maxInclusive"), expected))
+            _, data = self.convert(copy.deepcopy(descriptor))
+            self.assertEqual(data["ValidRange"], valid_range)
+            self.assertIn("only in YAMCS", data["#comment"])
+            _, data = self.convert(descriptor, is_command=True)
+            self.assertEqual(data["ValidRangeSet"], [{"ValidRange": valid_range}])
+            self.assertIn("only in YAMCS", data["#comment"])
+        _, data = self.convert(range_type("U64 in (--, 2^63]", U64, None, (2 ** 63, True)))
+        self.assertEqual(data["ValidRange"], {"maxInclusive": -(2 ** 63)})
         _, data = self.convert(range_type("U64 in [1, 2^63)", U64, (1, True), (2 ** 63, False)))
         self.assertEqual(data["ValidRange"], {"minInclusive": 1, "maxInclusive": 2 ** 63 - 1})
+        self.assertNotIn("#comment", data)
         _, data = self.convert(range_type("U64 in [0, 2^64)", U64, (0, True), (2 ** 64, False)))
         self.assertNotIn("ValidRange", data)
+        self.assertNotIn("#comment", data)
 
     def test_alias_base_type(self):
         """A base type that is an alias is replaced by the type it stands for, through any number of aliases"""
@@ -400,6 +415,7 @@ class TestRangeVectorGeneration(unittest.TestCase):
             )
             assert cls.result.returncode == 0, f"CLI failed\nStdout: {cls.result.stdout}\nStderr: {cls.result.stderr}"
             cls.valid, cls.errors = validate_xtce(output_path)
+            cls.text = output_path.read_text()
             cls.root = ET.parse(output_path).getroot()
 
     def find(self, tag, name):
@@ -415,6 +431,10 @@ class TestRangeVectorGeneration(unittest.TestCase):
     def test_schema_valid(self):
         """The generated XML validates against the XTCE schema"""
         self.assertTrue(self.valid, f"Generated XML does not validate against XSD schema. Errors: {self.errors[:5]}")
+
+    def test_large_range_comment(self):
+        """The XML itself says that the bounds of a large range work only in YAMCS"""
+        self.assertEqual(self.text.count("<!-- Works only in YAMCS for now: the valid range is 1 to 18446744073709551615"), 2)
 
     def test_range_parameter_types(self):
         """Telemetry range types carry a ValidRange and the encoding of the base type"""
@@ -437,6 +457,7 @@ class TestRangeVectorGeneration(unittest.TestCase):
             "level": "/TestDeployment/I16_ge_n10_lt_10",
             "gain": "/TestDeployment/F32_gt_0p0_le_10p5",
             "aliased": "/TestDeployment/Rv/Percent",
+            "large": "/TestDeployment/U64_ge_1",
         })
         self.assertIsNotNone(self.find("IntegerArgumentType", "Percent").find(f"{XTCE_NS}ValidRangeSet"))
 
@@ -630,6 +651,44 @@ class TestOutputValidation(unittest.TestCase):
                 self.assertEqual(len(found), 1, f"{name} {use}")
                 if name == "Total":
                     self.assertRegex(found[0].get("baseType"), "^/[^/.]+/Al/Count$")
+
+    def test_undefined_type_fails(self):
+        """A dictionary lacking a type the output needs fails, naming the type"""
+        with open(Path(__file__).parent / "data" / "SimpleTestDictionary.json") as file_handle:
+            dictionary = json.load(file_handle)
+        dictionary["typeDefinitions"] = [item for item in dictionary["typeDefinitions"]
+                                         if item["qualifiedName"] != "FwOpcodeType"]
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path, output_path = Path(temp_dir) / "dictionary.json", Path(temp_dir) / "dictionary.xml"
+            json_path.write_text(json.dumps(dictionary))
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                main([str(json_path), "-o", str(output_path)])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("Argument type FwOpcodeType is not defined", stderr.getvalue())
+
+    def test_type_lookup(self):
+        """References are looked up as absolute or from each parent, apart for parameter and argument types"""
+        content = """<?xml version="1.0"?>
+            <SpaceSystem name="T" xmlns="http://www.omg.org/spec/XTCE/20180204">
+            <TelemetryMetaData><ParameterTypeSet><!-- comment --><IntegerParameterType name="U8"/></ParameterTypeSet>
+            </TelemetryMetaData>
+            <SpaceSystem name="A"><TelemetryMetaData>
+            <ParameterTypeSet><IntegerParameterType name="Local"/></ParameterTypeSet>
+            <ParameterSet><Parameter name="p" parameterTypeRef="{}"/></ParameterSet>
+            </TelemetryMetaData></SpaceSystem>
+            <SpaceSystem name="B"><CommandMetaData>
+            <ArgumentTypeSet><IntegerArgumentType name="Arg"/></ArgumentTypeSet>
+            </CommandMetaData></SpaceSystem></SpaceSystem>"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            xml_path = Path(temp_dir) / "types.xml"
+            for reference in ("U8", "Local", "A/Local", "/T/A/Local", "/T/U8"):
+                xml_path.write_text(content.format(reference))
+                self.assertEqual(find_undefined_types(xml_path), [])
+            for reference in ("U16", "/T/Local", "/A/Local", "/T/B/Arg"):
+                xml_path.write_text(content.format(reference))
+                self.assertEqual(find_undefined_types(xml_path), [
+                    f"Parameter type {reference} is not defined, but is used by Parameter p of T/A"])
 
     def test_schema_detects_infinite_bound(self):
         """An infinity as Python writes it does not pass the schema"""

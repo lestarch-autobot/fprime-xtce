@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .convert import convert_fprime_types, generate_xtce_parameters, ConversionMode
 from .container_generation import generate_xtce_containers, generate_xtce_commands
-from .xtce import build_xtce_structure, validate_xtce, write_xtce_xml
+from .xtce import build_xtce_structure, find_undefined_types, validate_xtce, write_xtce_xml
 from .utilities import expand_named_aliases, name_range_types
 from .vectors import expand_vectors
 
@@ -131,8 +131,9 @@ def main(args=None):
     write_xtce_xml(xtce_structure, parsed_args.output)
 
     # Step 7: Validate output file
-    is_valid, errors = validate_xtce(parsed_args.output)
-    if not is_valid:
+    _, errors = validate_xtce(parsed_args.output)
+    errors += find_undefined_types(parsed_args.output)
+    if errors:
         print(f"[ERROR] {parsed_args.output} is not valid XTCE:", file=sys.stderr)
         for error in errors:
             print(f"  - {error}", file=sys.stderr)
